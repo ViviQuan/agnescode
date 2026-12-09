@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index dca128d3a790378c51a24a16d92585178343b278..da75f9d64acd2b607abd15079ce2d03b7a8d675a 100644
+index dca128d3a790378c51a24a16d92585178343b278..ad395b83d3c5c4195531a973d1ad816b5a809753 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -696,7 +696,7 @@ var OpenAICompatibleChatLanguageModel = class {
@@ -11,8 +11,37 @@ index dca128d3a790378c51a24a16d92585178343b278..da75f9d64acd2b607abd15079ce2d03b
                });
                return;
              }
+@@ -766,25 +766,20 @@ var OpenAICompatibleChatLanguageModel = class {
+               for (const toolCallDelta of delta.tool_calls) {
+                 const index = (_c = toolCallDelta.index) != null ? _c : toolCalls.length;
+                 if (toolCalls[index] == null) {
+-                  if (toolCallDelta.id == null) {
+-                    throw new import_provider3.InvalidResponseDataError({
+-                      data: toolCallDelta,
+-                      message: `Expected 'id' to be a string.`
+-                    });
+-                  }
+                   if (((_d = toolCallDelta.function) == null ? void 0 : _d.name) == null) {
+                     throw new import_provider3.InvalidResponseDataError({
+                       data: toolCallDelta,
+                       message: `Expected 'function.name' to be a string.`
+                     });
+                   }
++                  const id = toolCallDelta.id != null ? toolCallDelta.id : (0, import_provider_utils2.generateId)();
+                   controller.enqueue({
+                     type: "tool-input-start",
+-                    id: toolCallDelta.id,
++                    id,
+                     toolName: toolCallDelta.function.name
+                   });
+                   toolCalls[index] = {
+-                    id: toolCallDelta.id,
++                    id,
+                     type: "function",
+                     function: {
+                       name: toolCallDelta.function.name,
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 3b1e1b6bdec5032e3b4fa5ffbcc8cdf3dfe1cc40..eaffc446f80552ea0b26573b89daa4dfc7776e6e 100644
+index 3b1e1b6bdec5032e3b4fa5ffbcc8cdf3dfe1cc40..b2867c06a99793f6f8d119a06efa28333d9a3b41 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -683,7 +683,7 @@ var OpenAICompatibleChatLanguageModel = class {
@@ -24,8 +53,37 @@ index 3b1e1b6bdec5032e3b4fa5ffbcc8cdf3dfe1cc40..eaffc446f80552ea0b26573b89daa4df
                });
                return;
              }
+@@ -753,25 +753,20 @@ var OpenAICompatibleChatLanguageModel = class {
+               for (const toolCallDelta of delta.tool_calls) {
+                 const index = (_c = toolCallDelta.index) != null ? _c : toolCalls.length;
+                 if (toolCalls[index] == null) {
+-                  if (toolCallDelta.id == null) {
+-                    throw new InvalidResponseDataError({
+-                      data: toolCallDelta,
+-                      message: `Expected 'id' to be a string.`
+-                    });
+-                  }
+                   if (((_d = toolCallDelta.function) == null ? void 0 : _d.name) == null) {
+                     throw new InvalidResponseDataError({
+                       data: toolCallDelta,
+                       message: `Expected 'function.name' to be a string.`
+                     });
+                   }
++                  const id = toolCallDelta.id ?? generateId();
+                   controller.enqueue({
+                     type: "tool-input-start",
+-                    id: toolCallDelta.id,
++                    id,
+                     toolName: toolCallDelta.function.name
+                   });
+                   toolCalls[index] = {
+-                    id: toolCallDelta.id,
++                    id,
+                     type: "function",
+                     function: {
+                       name: toolCallDelta.function.name,
 diff --git a/src/chat/openai-compatible-chat-language-model.ts b/src/chat/openai-compatible-chat-language-model.ts
-index 8c622db23c2d9a7373701f5a1b0c2ba109e24602..643c3db68a6043e097edc1122e0eb53fd13495c5 100644
+index 8c622db23c2d9a7373701f5a1b0c2ba109e24602..99201de9a3a844e51cc3b52b74a9a30d438591aa 100644
 --- a/src/chat/openai-compatible-chat-language-model.ts
 +++ b/src/chat/openai-compatible-chat-language-model.ts
 @@ -442,7 +442,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
@@ -37,3 +95,39 @@ index 8c622db23c2d9a7373701f5a1b0c2ba109e24602..643c3db68a6043e097edc1122e0eb53f
                });
                return;
              }
+@@ -533,13 +533,6 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
+                 const index = toolCallDelta.index ?? toolCalls.length;
+ 
+                 if (toolCalls[index] == null) {
+-                  if (toolCallDelta.id == null) {
+-                    throw new InvalidResponseDataError({
+-                      data: toolCallDelta,
+-                      message: `Expected 'id' to be a string.`,
+-                    });
+-                  }
+-
+                   if (toolCallDelta.function?.name == null) {
+                     throw new InvalidResponseDataError({
+                       data: toolCallDelta,
+@@ -547,14 +540,19 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
+                     });
+                   }
+ 
++                  // Some OpenAI-compatible providers omit `id` on the first delta
++                  // of a streamed tool call. Synthesize one so the whole stream is
++                  // not dropped (mirrors the tolerance the AI SDK v6 added).
++                  const id = toolCallDelta.id ?? generateId();
++
+                   controller.enqueue({
+                     type: 'tool-input-start',
+-                    id: toolCallDelta.id,
++                    id,
+                     toolName: toolCallDelta.function.name,
+                   });
+ 
+                   toolCalls[index] = {
+-                    id: toolCallDelta.id,
++                    id,
+                     type: 'function',
+                     function: {
+                       name: toolCallDelta.function.name,
