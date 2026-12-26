@@ -93,7 +93,8 @@ export function retryable(error: Err, provider: string) {
       !(status !== undefined && status >= 500) &&
       !matchesRetryableMessage(error.data.message) &&
       !matchesRetryableMessage(error.data.responseBody)
-    ) return undefined
+    )
+      return undefined
     if (error.data.responseBody?.includes("FreeUsageLimitError")) {
       return {
         message: GO_UPSELL_MESSAGE,
@@ -101,8 +102,7 @@ export function retryable(error: Err, provider: string) {
           reason: "free_tier_limit",
           provider,
           title: "Free limit reached",
-          message:
-            "Subscribe to AgnesCode Go for reliable access to the best open-source models for $10/month.",
+          message: "Subscribe to AgnesCode Go for reliable access to the best open-source models for $10/month.",
           label: "subscribe",
           link: GO_UPSELL_URL,
         },
@@ -151,6 +151,20 @@ export function retryable(error: Err, provider: string) {
   if (lower.includes("exhausted") || lower.includes("unavailable")) return { message: "Provider is overloaded" }
   if (matchesRetryableMessage(message)) return { message }
   return undefined
+}
+
+/** Shown once after the in-request retry budget is spent, so the next turn can proceed. */
+export const CONTINUATION_PROMPT =
+  "Continue from the last completed step. The interrupted request was discarded; do not repeat a completed tool call."
+
+/**
+ * A stop the request retry budget already gave up on, excluding quota upsells.
+ * Auth, abort, overflow, and content-filter errors are not continuable.
+ */
+export function continuableStop(error: Err | undefined, provider: string) {
+  if (!error) return false
+  const retry = retryable(error, provider)
+  return retry !== undefined && retry.action === undefined
 }
 
 function matchesRetryableMessage(value: unknown) {

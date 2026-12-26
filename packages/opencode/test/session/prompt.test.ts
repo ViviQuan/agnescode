@@ -35,6 +35,7 @@ import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionRetry } from "../../src/session/retry"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -164,6 +165,100 @@ const blockingProcessor = Layer.succeed(
   }),
 )
 
+type ProcessorStep = "retryable" | "retryable-with-tool" | "retryable-with-follow-up" | "auth" | "quota" | "finish"
+const processorScript: { steps: ProcessorStep[]; calls: number } = { steps: [], calls: 0 }
+
+const scriptedProcessor = Layer.succeed(
+  SessionProcessor.Service,
+  SessionProcessor.Service.of({
+    create: (input) =>
+      Effect.sync(() => ({
+        get message() {
+          return input.assistantMessage
+        },
+        updateToolCall: () => Effect.succeed(undefined),
+        completeToolCall: () => Effect.void,
+        process: () =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            processorScript.calls++
+            const step = processorScript.steps.shift() ?? "finish"
+            if (step === "finish") {
+              input.assistantMessage.finish = "stop"
+              input.assistantMessage.time.completed = Date.now()
+              yield* sessions.updateMessage(input.assistantMessage)
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: input.assistantMessage.id,
+                sessionID: input.sessionID,
+                type: "text",
+                text: "continued",
+              })
+              return "continue" as const
+            }
+            if (step === "auth") {
+              input.assistantMessage.error = {
+                name: "ProviderAuthError",
+                data: { providerID: input.model.providerID, message: "Unauthorized" },
+              }
+              input.assistantMessage.time.completed = Date.now()
+              yield* sessions.updateMessage(input.assistantMessage)
+              return "stop" as const
+            }
+            if (step === "quota") {
+              input.assistantMessage.error = {
+                name: "APIError",
+                data: {
+                  message: "Free usage exceeded",
+                  isRetryable: true,
+                  statusCode: 429,
+                  responseBody: JSON.stringify({ error: { type: "FreeUsageLimitError" } }),
+                },
+              }
+              input.assistantMessage.time.completed = Date.now()
+              yield* sessions.updateMessage(input.assistantMessage)
+              return "stop" as const
+            }
+            if (step === "retryable-with-tool") {
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: input.assistantMessage.id,
+                sessionID: input.sessionID,
+                type: "tool",
+                callID: "call_pending",
+                tool: "read",
+                state: { status: "pending", input: {}, raw: "{}" },
+              })
+            }
+            if (step === "retryable-with-follow-up") {
+              const msg = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID: input.sessionID,
+                agent: "build",
+                model: { providerID: input.model.providerID, modelID: input.model.id },
+                time: { created: Date.now() },
+              })
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID: input.sessionID,
+                type: "text",
+                text: "user already continued",
+              })
+            }
+            input.assistantMessage.error = {
+              name: "APIError",
+              data: { message: "Bad gateway", statusCode: 502, isRetryable: true },
+            }
+            input.assistantMessage.time.completed = Date.now()
+            yield* sessions.updateMessage(input.assistantMessage)
+            return "stop" as const
+          }) as Effect.Effect<SessionProcessor.Result>,
+      })),
+  }),
+)
+
 const runtimeFlags = RuntimeFlags.layer({ experimentalEventSystem: true })
 
 const testLLMServerNode = LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] })
@@ -208,20 +303,24 @@ const promptRoot = LayerNode.group([
   RuntimeFlags.node,
 ])
 
-function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" }) {
+function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" | "scripted" }) {
   const replacements = [
     [SessionSummary.node, summary],
     [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, runtimeFlags],
   ] as const
-  if (input?.processor === "blocking") {
-    return LayerNode.compile(promptRoot, [...replacements, [SessionProcessor.node, blockingProcessor]])
-  }
+  const processor =
+    input?.processor === "blocking"
+      ? blockingProcessor
+      : input?.processor === "scripted"
+        ? scriptedProcessor
+        : undefined
+  if (processor) return LayerNode.compile(promptRoot, [...replacements, [SessionProcessor.node, processor]])
   return LayerNode.compile(promptRoot, replacements)
 }
 
-function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" }) {
+function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" | "scripted" }) {
   const root = LayerNode.group([promptRoot, testLLMServerNode])
   const replacements = [
     [SessionSummary.node, summary],
@@ -229,9 +328,13 @@ function makeHttp(input?: { mcpInstructions?: MCP.ServerInstructions[]; processo
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, runtimeFlags],
   ] as const
-  if (input?.processor === "blocking") {
-    return LayerNode.compile(root, [...replacements, [SessionProcessor.node, blockingProcessor]])
-  }
+  const processor =
+    input?.processor === "blocking"
+      ? blockingProcessor
+      : input?.processor === "scripted"
+        ? scriptedProcessor
+        : undefined
+  if (processor) return LayerNode.compile(root, [...replacements, [SessionProcessor.node, processor]])
   return LayerNode.compile(root, replacements)
 }
 
@@ -240,6 +343,7 @@ function makeHttpNoLLMServer(input?: { mcpInstructions?: MCP.ServerInstructions[
 }
 
 const it = testEffect(makeHttp())
+const scripted = testEffect(makeHttp({ processor: "scripted" }))
 const noLLMServer = testEffect(makeHttpNoLLMServer())
 const raceNoLLMServer = testEffect(makeHttpNoLLMServer({ processor: "blocking" }))
 const withMcpInstructions = testEffect(
@@ -782,6 +886,130 @@ it.instance("static loop returns assistant text through local provider", () =>
     expect(result.parts.some((part) => part.type === "text" && part.text === "world")).toBe(true)
     expect(yield* llm.hits).toHaveLength(1)
     expect(yield* llm.pending).toBe(0)
+  }),
+)
+
+const resetProcessorScript = (steps: ProcessorStep[]) => {
+  processorScript.steps = [...steps]
+  processorScript.calls = 0
+}
+
+const textParts = (messages: SessionV1.WithParts[]) =>
+  messages.flatMap((message) => message.parts.filter((part) => part.type === "text").map((part) => part.text))
+
+scripted.instance("continues once after a retryable stop and settles a pending tool", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    resetProcessorScript(["retryable-with-tool", "finish"])
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    const tool = messages.flatMap((message) => message.parts).find((part) => part.type === "tool")
+
+    expect(processorScript.calls).toBe(2)
+    expect(textParts(messages)).toEqual(["hello", SessionRetry.CONTINUATION_PROMPT, "continued"])
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+    expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.metadata?.interrupted : undefined).toBe(
+      true,
+    )
+    expect(messages.filter((message) => message.info.role === "assistant" && message.info.error).length).toBe(1)
+  }),
+)
+
+scripted.instance("does not chain a second retryable stop", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    resetProcessorScript(["retryable", "retryable", "finish"])
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+
+    expect(processorScript.calls).toBe(2)
+    expect(processorScript.steps).toEqual(["finish"])
+    expect(textParts(messages).filter((text) => text === SessionRetry.CONTINUATION_PROMPT)).toHaveLength(1)
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.error?.name).toBe("APIError")
+  }),
+)
+
+scripted.instance("uses a user follow-up as the continuation", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    resetProcessorScript(["retryable-with-follow-up", "finish"])
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+
+    expect(processorScript.calls).toBe(2)
+    expect(textParts(messages)).toEqual(["hello", "user already continued", "continued"])
+    expect(result.parts.some((part) => part.type === "text" && part.text === "continued")).toBe(true)
+  }),
+)
+
+scripted.instance("does not continue auth or quota stops", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+
+    resetProcessorScript(["auth", "finish"])
+    const authChat = yield* sessions.create({ title: "Pinned" })
+    yield* prompt.prompt({
+      sessionID: authChat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    const auth = yield* prompt.loop({ sessionID: authChat.id })
+    expect(processorScript.calls).toBe(1)
+    expect(auth.info.role).toBe("assistant")
+    if (auth.info.role === "assistant") expect(auth.info.error?.name).toBe("ProviderAuthError")
+    expect(textParts(yield* sessions.messages({ sessionID: authChat.id }))).toEqual(["hello"])
+
+    resetProcessorScript(["quota", "finish"])
+    const quotaChat = yield* sessions.create({ title: "Pinned" })
+    yield* prompt.prompt({
+      sessionID: quotaChat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    const quota = yield* prompt.loop({ sessionID: quotaChat.id })
+    expect(processorScript.calls).toBe(1)
+    expect(quota.info.role).toBe("assistant")
+    if (quota.info.role === "assistant") expect(quota.info.error?.name).toBe("APIError")
+    expect(textParts(yield* sessions.messages({ sessionID: quotaChat.id }))).toEqual(["hello"])
   }),
 )
 
