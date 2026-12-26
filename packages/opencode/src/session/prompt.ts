@@ -31,6 +31,7 @@ import { ConfigMarkdown } from "@/config/markdown"
 import { SessionSummary } from "./summary"
 import { NamedError } from "@agnes-ai/core/util/error"
 import { SessionProcessor } from "./processor"
+import { SessionRetry } from "./retry"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
@@ -1078,11 +1079,37 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
+    const settleInterruptedTools = Effect.fn("SessionPrompt.settleInterruptedTools")(function* (input: {
+      sessionID: SessionID
+      messageID: MessageID
+    }) {
+      const msgs = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+      const msg = msgs.find((item) => item.info.id === input.messageID)
+      if (!msg) return
+      const end = Date.now()
+      for (const part of msg.parts) {
+        if (part.type !== "tool") continue
+        if (part.state.status !== "pending" && part.state.status !== "running") continue
+        const start = part.state.status === "running" ? part.state.time.start : end
+        yield* sessions.updatePart({
+          ...part,
+          state: {
+            status: "error",
+            input: part.state.input,
+            error: "Tool execution was interrupted",
+            metadata: { interrupted: true },
+            time: { start, end },
+          },
+        })
+      }
+    })
+
     const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
+        let continuedRetryable = false
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -1218,7 +1245,7 @@ const layer = Layer.effect(
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
-          const outcome: "break" | "continue" = yield* Effect.gen(function* () {
+          const outcome: "break" | "continue" | "continue-retryable" = yield* Effect.gen(function* () {
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
@@ -1315,7 +1342,18 @@ const layer = Layer.effect(
               }
             }
 
-            if (result === "stop") return "break" as const
+            if (result === "stop") {
+              // One follow-up after a transient stop. A user message already waiting is that
+              // follow-up. Quota, auth, abort, and a second stop of the same kind still end the run.
+              if (SessionRetry.continuableStop(handle.message.error, model.providerID)) {
+                yield* settleInterruptedTools({ sessionID, messageID: handle.message.id })
+                const fresh = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
+                const followUpWaiting = MessageV2.latest(fresh).user?.id !== lastUser.id
+                if (!continuedRetryable && !followUpWaiting) return "continue-retryable" as const
+                if (followUpWaiting) return "continue" as const
+              }
+              return "break" as const
+            }
             if (result === "compact") {
               yield* compaction.create({
                 sessionID,
@@ -1331,6 +1369,22 @@ const layer = Layer.effect(
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
           if (outcome === "break") break
+          if (outcome === "continue-retryable") {
+            continuedRetryable = true
+            // Text only, so the image-part failure channel cannot fire here.
+            yield* createUserMessage({
+              sessionID,
+              agent: lastUser.agent,
+              model: {
+                providerID: lastUser.model.providerID,
+                modelID: lastUser.model.modelID,
+              },
+              variant: lastUser.model.variant,
+              format: lastUser.format,
+              system: lastUser.system,
+              parts: [{ type: "text", text: SessionRetry.CONTINUATION_PROMPT }],
+            }).pipe(Effect.orDie)
+          }
           continue
         }
 

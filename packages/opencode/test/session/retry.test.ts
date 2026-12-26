@@ -261,6 +261,30 @@ describe("session.retry.retryable", () => {
     )
 
     expect(SessionRetry.retryable(error, retryProvider)).toEqual({ message: "Bad gateway" })
+    expect(SessionRetry.continuableStop(error, retryProvider)).toBe(true)
+  })
+
+  test("does not continue auth, abort, overflow, or quota stops", () => {
+    const auth = new SessionV1.AuthError({ providerID: retryProvider, message: "Unauthorized" }).toObject()
+    const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
+    const overflow = new SessionV1.ContextOverflowError({
+      message: "Input exceeds context window of this model",
+    }).toObject()
+    const quota = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Free usage exceeded",
+        isRetryable: true,
+        statusCode: 429,
+        responseBody: JSON.stringify({ error: { type: "FreeUsageLimitError" } }),
+      }).toObject(),
+    )
+
+    expect(SessionRetry.continuableStop(undefined, retryProvider)).toBe(false)
+    expect(SessionRetry.continuableStop(auth, retryProvider)).toBe(false)
+    expect(SessionRetry.continuableStop(aborted, retryProvider)).toBe(false)
+    expect(SessionRetry.continuableStop(overflow, retryProvider)).toBe(false)
+    expect(SessionRetry.continuableStop(quota, retryProvider)).toBe(false)
+    expect(SessionRetry.CONTINUATION_PROMPT).toContain("do not repeat a completed tool call")
   })
 
   test("retries 503 service unavailable errors", () => {
